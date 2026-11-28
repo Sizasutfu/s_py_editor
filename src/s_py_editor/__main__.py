@@ -10,6 +10,7 @@ import time
 import keyword
 import builtins
 from collections import deque
+from pathlib import Path
 
 try:
     import jedi
@@ -43,13 +44,79 @@ from prompt_toolkit.widgets import TextArea
 from pygments.lexers.python import PythonLexer
 
 
+def _get_version():
+    # 1) Normal case: package is installed / importable
+    try:
+        from s_py_editor import __version__
+        return __version__
+    except ImportError:
+        pass
+    # 2) Running this file directly: read __init__.py next to us
+    try:
+        init_path = Path(__file__).parent / "__init__.py"
+        for line in init_path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if line.startswith("__version__"):
+                return line.split("=", 1)[1].strip().strip("\"'")
+    except Exception:
+        pass
+    return "dev"
+
+
+VERSION = _get_version()
+
+
+# ---------- CLI arguments ----------
+
+def _cli_version():
+    print(f"s-py-editor {VERSION}")
+    sys.exit(0)
+
+
+def _cli_help():
+    print(f"""s-py-editor {VERSION}
+A terminal-based Python code editor with syntax highlighting, auto-completion,
+a file sidebar, and code execution.
+
+Usage:
+  spy [FILE]              Open FILE (or start with an empty buffer)
+  spy -v, --version       Show the version and exit
+  spy -h, --help          Show this help and exit
+
+Editor keys:
+  F5 / Ctrl+R      Run (selection -> enclosing loop -> file)
+  Ctrl+S           Save (opens save-as if untitled)
+  Ctrl+X           Stop running code
+  Ctrl+G           Focus input bar (while a script runs)
+  Ctrl+B           Toggle file sidebar
+  Ctrl+E           Toggle output panel
+  Ctrl+Z / Ctrl+Y  Undo / Redo
+  Ctrl+Q           Quit
+""")
+    sys.exit(0)
+
+
+_cli_args = sys.argv[1:]
+if '-v' in _cli_args or '--version' in _cli_args:
+    _cli_version()
+if '-h' in _cli_args or '--help' in _cli_args:
+    _cli_help()
+
+# First non-flag argument is treated as the file to open
+FILE_PATH = None
+for _arg in _cli_args:
+    if not _arg.startswith('-'):
+        FILE_PATH = _arg
+        break
+
+
 # ---------- Config ----------
 
-FILE_PATH = sys.argv[1] if len(sys.argv) > 1 else None
 ROOT_DIR = os.getcwd()
 SIDEBAR_WIDTH = 32
 OUTPUT_MIN_HEIGHT = 3    # rows, including the header line
 OUTPUT_MAX_HEIGHT = 12
+KEYBOARD_GRACE_SECONDS = 10   # how long mouse stays released after tapping [KB]
 INDENT = '    '
 
 # On Termux, mouse reporting steals taps that would otherwise reopen the
@@ -129,10 +196,21 @@ status = {'message': 'Ready'}
 dirty = {'v': False}
 pending = {'target': None, 'overwrite': None}
 dialog_state = {'active': False}
-mouse_state = {'on': not IS_TERMUX}
+
+# on        = the user's mouse preference (Ctrl+T)
+# suspended = mouse temporarily released so a tap can reopen the soft keyboard
+mouse_state = {
+    'on': not IS_TERMUX,
+    'suspended': False,
+    'token': 0,
+    'size': None,
+}
 
 dialog_active = Condition(lambda: dialog_state['active'])
 dialog_inactive = ~dialog_active
+mouse_active = Condition(
+    lambda: mouse_state['on'] and not mouse_state['suspended']
+)
 
 
 def invalidate():
@@ -226,6 +304,9 @@ exec_state = {
     'show_output': False,
 }
 
+# The input bar is only visible while a script is running
+input_visible = Condition(lambda: exec_state['running'])
+
 # scroll = rows above the newest output (0 = follow the tail)
 output_view = {
     'scroll': 0,
@@ -242,6 +323,71 @@ tree_state = {
     'selected': 0,
     'items': [],
 }
+
+
+# ---------- Soft keyboard helper (mouse stays on, keyboard still reachable) ----------
+
+def resume_mouse(message=None):
+    """Give the mouse back to the editor."""
+    mouse_state['token'] += 1
+    mouse_state['suspended'] = False
+    mouse_state['size'] = None
+    if message:
+        status['message'] = message
+
+
+def release_mouse_for_keyboard():
+    """Let go of the mouse so the next tap goes to Android and shows the keyboard.
+
+    The mouse comes back by itself when the terminal resizes (the keyboard
+    opened) or after KEYBOARD_GRACE_SECONDS, whichever happens first.
+    """
+    if not mouse_state['on']:
+        status['message'] = 'Mouse is already off: just tap the screen for the keyboard'
+        invalidate()
+        return
+
+    mouse_state['token'] += 1
+    token = mouse_state['token']
+    mouse_state['suspended'] = True
+    mouse_state['size'] = terminal_size()
+    status['message'] = 'Tap the screen now to open the keyboard'
+
+    def _timeout():
+        if mouse_state['token'] == token and mouse_state['suspended']:
+            resume_mouse('Mouse back on')
+            invalidate()
+
+    t = threading.Timer(KEYBOARD_GRACE_SECONDS, _timeout)
+    t.daemon = True
+    t.start()
+    invalidate()
+
+
+def _on_before_render(_app):
+    # The keyboard opening (or closing) changes the terminal size: that's our cue
+    # to turn the mouse back on.
+    if mouse_state['suspended'] and terminal_size() != mouse_state['size']:
+        resume_mouse('Keyboard changed, mouse back on')
+
+    # The script finished: hand focus back to the editor and clear the input bar
+    if not exec_state['running']:
+        if _app.layout.has_focus(input_area.window):
+            _app.layout.focus(buffer_control)
+        if input_area.text:
+            input_area.buffer.reset()
+
+
+def _kb_button_click(mouse_event):
+    if mouse_event.event_type == MouseEventType.MOUSE_UP:
+        release_mouse_for_keyboard()
+    return None
+
+
+def _in_button_click(mouse_event):
+    if mouse_event.event_type == MouseEventType.MOUSE_UP:
+        focus_input()
+    return None
 
 
 # ---------- File helpers ----------
@@ -322,6 +468,20 @@ def terminal_size():
         return 80, 24
 
 
+def get_header_text():
+    """Top bar showing app name, version, current file, and Python version."""
+    path = FILE_PATH or '<untitled>'
+    mod = '*' if dirty['v'] else ''
+    py_ver = f"Python {sys.version.split()[0]}"
+    return [
+        ('class:header.title', f' s-py-editor v{VERSION} '),
+        ('class:header.dim', '│ '),
+        ('class:header.file', f'{path}{mod} '),
+        ('class:header.dim', '│ '),
+        ('class:header.dim', f'{py_ver} '),
+    ]
+
+
 def get_status():
     path = FILE_PATH or '<untitled>'
     mod = '*' if dirty['v'] else ''
@@ -332,14 +492,23 @@ def get_status():
 
     if cols < 100:
         # Short hints for phones / narrow terminals
-        hints = '| F5 run  ^S save  ^X stop  ^T mouse  ^Q quit '
+        hints = '| F5 run  ^S save  ^X stop  ^G input  ^T mouse  ^Q quit '
     else:
         hints = (
             '|  Ctrl+B sidebar  Ctrl+A sel-all  Ctrl+Z undo  F5 run  '
-            'Ctrl+S save  Ctrl+X stop  Ctrl+E output  Alt+Up/Down scroll output  '
-            'Ctrl+T mouse  Ctrl+Q quit '
+            'Ctrl+S save  Ctrl+X stop  Ctrl+G input  Ctrl+E output  '
+            'Alt+Up/Down scroll output  Ctrl+T mouse  Ctrl+K keyboard  Ctrl+Q quit '
         )
-    return head + hints
+
+    fragments = []
+    if IS_TERMUX:
+        # Tappable button: releases the mouse so the next tap opens the keyboard
+        fragments.append(('class:kbbtn', ' [KB] ', _kb_button_click))
+    if exec_state['running']:
+        # Tappable button: jumps to the input bar so you can answer input()
+        fragments.append(('class:inbtn', ' [IN] ', _in_button_click))
+    fragments.append(('', head + hints))
+    return fragments
 
 
 def get_sidebar_text():
@@ -404,7 +573,7 @@ def get_output_text():
             ('class:output', '\n(no output yet)'),
         ]
 
-    state = 'running (Ctrl+X stops)' if exec_state['running'] else 'done'
+    state = 'running (^X stop, ^G input)' if exec_state['running'] else 'done'
     scroll = output_view['scroll']
 
     if scroll > 0:
@@ -546,6 +715,7 @@ def run_code(code, label, first_line=1):
     exec_state['label'] = label
     exec_state['stopped'] = False
     exec_state['show_output'] = True
+    input_area.buffer.reset()
 
     # Pad with blank lines so traceback line numbers match the editor
     source = '\n' * (first_line - 1) + code
@@ -570,7 +740,7 @@ def run_code(code, label, first_line=1):
         env = dict(os.environ, PYTHONUNBUFFERED='1', PYTHONIOENCODING='utf-8')
         proc = subprocess.Popen(
             [sys.executable, '-u', '-c', LAUNCHER, tmp_path, display, filevar],
-            stdin=subprocess.DEVNULL,
+            stdin=subprocess.PIPE,          # input() reads what you send from the input bar
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             cwd=cwd,
@@ -584,6 +754,11 @@ def run_code(code, label, first_line=1):
     exec_state['proc'] = proc
     exec_state['running'] = True
     status['message'] = f'Running {label}...'
+
+    # If the code reads input, jump straight to the input bar so you can answer
+    if 'input(' in code or 'sys.stdin' in code:
+        app.layout.focus(input_area.window)
+        status['message'] = 'Type your input, Enter sends it, Esc returns to the editor'
 
     def worker():
         decoder = codecs.getincrementaldecoder('utf-8')(errors='replace')
@@ -600,6 +775,10 @@ def run_code(code, label, first_line=1):
             sink.write(f'\n[output error: {e}]\n')
         finally:
             rc = proc.wait()
+            try:
+                proc.stdin.close()
+            except Exception:
+                pass
             try:
                 os.remove(tmp_path)
             except OSError:
@@ -722,6 +901,67 @@ filename_input = TextArea(
 )
 
 
+# ---------- Input bar (answers input() in the running script) ----------
+
+def send_to_process(data):
+    proc = exec_state['proc']
+    if not exec_state['running'] or proc is None or proc.stdin is None:
+        return False
+    try:
+        proc.stdin.write(data.encode('utf-8'))
+        proc.stdin.flush()
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def send_eof():
+    """Close the script's stdin, like Ctrl+D in a normal terminal."""
+    proc = exec_state['proc']
+    if exec_state['running'] and proc is not None and proc.stdin is not None:
+        try:
+            proc.stdin.close()
+        except OSError:
+            pass
+        status['message'] = 'Sent EOF: the script now sees end of input'
+    else:
+        status['message'] = 'Nothing running'
+
+
+def focus_input():
+    if not exec_state['running']:
+        status['message'] = 'Nothing running, press F5 to run first'
+    else:
+        app.layout.focus(input_area.window)
+        status['message'] = 'Input: Enter sends, Ctrl+D = EOF, Esc = back to editor'
+    invalidate()
+
+
+def do_send_input(buf):
+    line = buf.text
+    if not exec_state['running']:
+        status['message'] = 'Nothing running'
+        return False
+    if send_to_process(line + '\n'):
+        # The child's stdin is a pipe, so nothing echoes: show what you typed
+        # in the output panel right after the prompt.
+        exec_state['sink'].write(line + '\n')
+    else:
+        status['message'] = 'Script is not accepting input (stdin closed or script exited)'
+    invalidate()
+    return False  # clear the bar for the next line
+
+
+input_area = TextArea(
+    multiline=False,
+    accept_handler=do_send_input,
+    height=1,
+    prompt=' Input: ',
+    style='class:inputbar',
+    focusable=True,
+)
+
+
 # ---------- Sidebar key bindings ----------
 
 sidebar_kb = KeyBindings()
@@ -824,6 +1064,12 @@ sidebar_window = Window(
 
 # ---------- Layout ----------
 
+header_window = Window(
+    FormattedTextControl(get_header_text),
+    height=1,
+    style='class:header',
+)
+
 body = VSplit([
     ConditionalContainer(
         sidebar_window,
@@ -837,13 +1083,21 @@ body = VSplit([
             filter=Condition(lambda: exec_state['show_output']),
         ),
         status_window,
-        # Save prompt sits on the last row, directly above the soft keyboard
+        # Save prompt sits near the last row, directly above the soft keyboard
         ConditionalContainer(filename_input, filter=dialog_active),
+        # Input bar: last row while a script is running
+        ConditionalContainer(input_area, filter=input_visible),
     ]),
 ])
 
+# Wrap the entire body in an HSplit so the header spans the full width
+main_layout = HSplit([
+    header_window,
+    body,
+])
+
 root_container = FloatContainer(
-    content=body,
+    content=main_layout,
     floats=[
         Float(
             xcursor=True,
@@ -859,6 +1113,7 @@ root_container = FloatContainer(
 kb = KeyBindings()
 not_sidebar = ~has_focus(sidebar_control)
 in_editor = has_focus(buffer_control)
+input_focused = has_focus(input_area.buffer)
 output_visible = Condition(lambda: exec_state['show_output'])
 can_scroll_output = output_visible & dialog_inactive
 
@@ -876,12 +1131,17 @@ def toggle_sidebar(event):
 
 @kb.add('c-t', filter=dialog_inactive)
 def toggle_mouse(event):
+    resume_mouse()  # cancel any pending keyboard release
     mouse_state['on'] = not mouse_state['on']
     if mouse_state['on']:
-        status['message'] = 'Mouse ON (swipe the output to scroll; Ctrl+T to turn off)'
+        status['message'] = 'Mouse ON (swipe output to scroll; tap [KB] for keyboard)'
     else:
         status['message'] = 'Mouse OFF (taps can reopen the keyboard)'
     event.app.invalidate()
+
+@kb.add('c-k', filter=dialog_inactive)
+def keyboard_key(event):
+    release_mouse_for_keyboard()
 
 @kb.add('c-a', filter=has_focus(buffer_control))
 def select_all(event):
@@ -942,6 +1202,26 @@ def undo(event):
 def redo(event):
     event.current_buffer.redo()
     status['message'] = 'Redo'
+
+
+# ----- Input bar (answer input() while a script runs) -----
+
+@kb.add('c-g', filter=dialog_inactive)
+@kb.add('f6', filter=dialog_inactive)
+def goto_input(event):
+    focus_input()
+
+@kb.add('c-d', filter=input_focused)
+def send_eof_key(event):
+    send_eof()
+    event.app.invalidate()
+
+# Not eager, so Alt+key output scrolling (Esc then Up/Down...) still works from here
+@kb.add('escape', filter=input_focused)
+def leave_input(event):
+    event.app.layout.focus(buffer_control)
+    status['message'] = 'Editor focused (Ctrl+G to type input again)'
+    event.app.invalidate()
 
 
 # ----- Output scrolling (Alt+key; on Termux tap ALT, then the key) -----
@@ -1055,6 +1335,13 @@ style = Style.from_dict({
     'output': 'bg:#1a1a2a #dddddd',
     'output.header': 'bg:#2e2e5e #ffffff bold',
     'savebar': 'bg:#1f3a8a #ffffff bold',
+    'inputbar': 'bg:#1f6a3a #ffffff bold',
+    'kbbtn': 'bg:#1f3a8a #ffffff bold',
+    'inbtn': 'bg:#1f6a3a #ffffff bold',
+    'header': 'bg:#2a2a3a #ffffff',
+    'header.title': 'bg:#2a2a3a #aaddff bold',
+    'header.file': 'bg:#2a2a3a #aaffaa',
+    'header.dim': 'bg:#2a2a3a #888888',
 })
 
 
@@ -1066,8 +1353,9 @@ app = Application(
     key_bindings=kb,
     full_screen=True,
     style=style,
-    mouse_support=Condition(lambda: mouse_state['on']),
+    mouse_support=mouse_active,
 )
+app.before_render += _on_before_render
 
 
 def main():

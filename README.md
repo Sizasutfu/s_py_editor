@@ -17,17 +17,15 @@ Or with pip:
 pip install s-py-editor
 ```
 
-For smarter, context-aware completions, install [Jedi](https://github.com/davidhalter/jedi) too (optional):
-
-```bash
-pip install jedi
-```
-
 ## Usage
 
 ```bash
 spy                  # start with an empty buffer
-spy myfile.py        # open a file
+spy myfile.py        # open a specific file
+spy -v               # print the version and exit
+spy --version        # same as -v
+spy -h               # print help and exit
+spy --help           # same as -h
 ```
 
 The sidebar always lists the directory you launched `spy` from.
@@ -43,8 +41,10 @@ The sidebar always lists the directory you launched `spy` from.
 | `Tab` / `Shift+Tab` | Indent / dedent (`Tab` also accepts a completion) |
 | `Ctrl+B` | Show / hide the sidebar |
 | `Ctrl+E` | Show / hide the output panel |
+| `Ctrl+G` / `F6` | Focus the input bar (while a script is running) |
 | `Ctrl+X` | Stop running code |
 | `Ctrl+T` | Toggle mouse support |
+| `Ctrl+K` | Release mouse temporarily to open the keyboard (Termux) |
 | `Ctrl+Q` / `Ctrl+C` | Quit |
 
 If the buffer has unsaved changes, quitting or opening another file asks you to
@@ -61,10 +61,20 @@ repeat the action to confirm.
 Code runs in a separate Python process, so:
 
 - `Ctrl+X` stops it for real, even during `time.sleep()` or a tight loop
-- `sys.exit()`, crashes and `input()` can't affect the editor (`input()` gets EOF)
+- `sys.exit()` and crashes can't affect the editor
 - Every run starts fresh, so variables from earlier runs don't carry over
 - Tracebacks show your real file name and the correct line numbers, even when
   running a selection or loop
+
+### Input Bar
+
+If your script calls `input()`, the editor automatically opens an input bar at the bottom of the screen.
+
+- **Enter**: Sends the typed text to the script's standard input.
+- **Ctrl+D**: Sends EOF (End of File).
+- **Esc**: Returns focus to the editor without stopping the script.
+
+You can return to the input bar at any time by pressing `Ctrl+G`.
 
 ## Output panel
 
@@ -83,6 +93,10 @@ soft keyboard opens). It keeps the last 100,000 characters.
 While you're scrolled up, the header shows your position, and the view holds
 still even if the script keeps printing. Each new run jumps back to the newest
 output.
+
+## Header Bar
+
+The top line of the screen always shows the editor name and version, the current file name (with an asterisk if unsaved), and the Python version running your code.
 
 ## Sidebar
 
@@ -106,6 +120,8 @@ When the sidebar is focused (`Ctrl+B`):
 - **Mouse support starts off on Termux**, because mouse reporting stops taps from
   reopening the soft keyboard. Press `Ctrl+T` to turn it on (needed for swipe
   scrolling) and off again.
+- **Soft Keyboard**: If you turn mouse support on but need the keyboard back, tap the **`[KB]`** button on the bottom bar (or press `Ctrl+K`). This temporarily releases the mouse so your next tap opens the keyboard.
+- **Input Prompt**: If a script is waiting for `input()`, a green **`[IN]`** button appears on the bottom bar. Tap it to jump straight to the input bar.
 - For `Alt` shortcuts, tap **ALT** in the extra-keys row, then the key.
 - Add `CTRL`, `ESC`, `ALT` and a keyboard toggle to your extra keys in
   `~/.termux/termux.properties`, then run `termux-reload-settings`:
@@ -119,7 +135,7 @@ extra-keys = [['ESC','TAB','CTRL','ALT','KEYBOARD','UP','DOWN','LEFT','RIGHT']]
 - Python 3.9+
 - `prompt_toolkit>=3.0`
 - `pygments>=2.0`
-- `jedi>=0.18` (optional, for better completions)
+- `jedi>=0.18` (installed automatically, for smart completions)
 
 ## License
 
