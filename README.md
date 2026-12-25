@@ -34,6 +34,7 @@ The sidebar always lists the directory you launched `spy` from.
 
 | Key | Action |
 |-----|--------|
+| `F1` / `Ctrl+O` | Show in-editor key bindings |
 | `F5` / `Ctrl+R` | Run selection → enclosing loop → whole file |
 | `Ctrl+S` | Save (asks for a filename if the buffer is untitled) |
 | `Ctrl+A` | Select all |
@@ -49,6 +50,16 @@ The sidebar always lists the directory you launched `spy` from.
 
 If the buffer has unsaved changes, quitting or opening another file asks you to
 repeat the action to confirm.
+
+## Help panel
+
+Press `F1` or `Ctrl+O` (or tap the **`[?]`** button on the bottom bar on
+Termux) to show a scrollable reference of every key binding, right inside the
+editor. The output panel and input bar stay visible while help is open, so you
+can read it next to a running script.
+
+Close help with `F1`, `Ctrl+O`, `Esc`, or the `[?]` button. Scroll it with
+`↑` / `↓` / `PgUp` / `PgDn` / `Home` / `End`.
 
 ## Running code
 
@@ -117,6 +128,9 @@ When the sidebar is focused (`Ctrl+B`):
 
 ## Termux / Android
 
+- **Help panel**: `F1` isn't available on most Termux keyboards. Use
+  **`Ctrl+O`** (tap CTRL, then O) or tap the **`[?]`** button on the bottom bar
+  (visible when mouse mode is on). Both open the same in-editor help.
 - **Mouse support starts off on Termux**, because mouse reporting stops taps from
   reopening the soft keyboard. Press `Ctrl+T` to turn it on (needed for swipe
   scrolling) and off again.

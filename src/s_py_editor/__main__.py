@@ -84,6 +84,7 @@ Usage:
   spy -h, --help          Show this help and exit
 
 Editor keys:
+  F1 / Ctrl+O      Show in-editor key bindings
   F5 / Ctrl+R      Run (selection -> enclosing loop -> file)
   Ctrl+S           Save (opens save-as if untitled)
   Ctrl+X           Stop running code
@@ -118,6 +119,7 @@ OUTPUT_MIN_HEIGHT = 3    # rows, including the header line
 OUTPUT_MAX_HEIGHT = 12
 KEYBOARD_GRACE_SECONDS = 10   # how long mouse stays released after tapping [KB]
 INDENT = '    '
+HELP_MAX_SCROLL = 40     # rough cap for the help panel's scroll offset
 
 # On Termux, mouse reporting steals taps that would otherwise reopen the
 # soft keyboard, so it starts OFF there (Ctrl+T toggles it).
@@ -197,6 +199,9 @@ dirty = {'v': False}
 pending = {'target': None, 'overwrite': None}
 dialog_state = {'active': False}
 
+# Help panel state (in-editor key-binding reference, toggled with F1 / Ctrl+O)
+help_state = {'visible': False, 'scroll': 0}
+
 # on        = the user's mouse preference (Ctrl+T)
 # suspended = mouse temporarily released so a tap can reopen the soft keyboard
 mouse_state = {
@@ -207,7 +212,10 @@ mouse_state = {
 }
 
 dialog_active = Condition(lambda: dialog_state['active'])
-dialog_inactive = ~dialog_active
+help_visible = Condition(lambda: help_state['visible'])
+# dialog_inactive also blocks editor operations while the help panel is up,
+# so F5/Ctrl+S etc. can't fire accidentally behind the help screen.
+dialog_inactive = ~dialog_active & ~help_visible
 mouse_active = Condition(
     lambda: mouse_state['on'] and not mouse_state['suspended']
 )
@@ -390,6 +398,20 @@ def _in_button_click(mouse_event):
     return None
 
 
+def _help_button_click(mouse_event):
+    if mouse_event.event_type == MouseEventType.MOUSE_UP:
+        help_state['visible'] = not help_state['visible']
+        help_state['scroll'] = 0
+        if help_state['visible']:
+            app.layout.focus(help_control)
+            status['message'] = 'Help — tap [?] or press Esc to close'
+        else:
+            app.layout.focus(buffer_control)
+            status['message'] = 'Help closed'
+        invalidate()
+    return None
+
+
 # ---------- File helpers ----------
 
 def load_file(path):
@@ -486,23 +508,25 @@ def get_status():
     path = FILE_PATH or '<untitled>'
     mod = '*' if dirty['v'] else ''
     run = ' [RUNNING]' if exec_state['running'] else ''
-    head = f' {path}{mod} | {status["message"]}{run} '
+    help_ind = ' [HELP]' if help_state['visible'] else ''
+    head = f' {path}{mod} | {status["message"]}{run}{help_ind} '
 
     cols, _ = terminal_size()
 
     if cols < 100:
         # Short hints for phones / narrow terminals
-        hints = '| F5 run  ^S save  ^X stop  ^G input  ^T mouse  ^Q quit '
+        hints = '| ^O help  F5 run  ^S save  ^X stop  ^G input  ^T mouse  ^Q quit '
     else:
         hints = (
-            '|  Ctrl+B sidebar  Ctrl+A sel-all  Ctrl+Z undo  F5 run  '
+            '|  Ctrl+O help  Ctrl+B sidebar  Ctrl+A sel-all  Ctrl+Z undo  F5 run  '
             'Ctrl+S save  Ctrl+X stop  Ctrl+G input  Ctrl+E output  '
             'Alt+Up/Down scroll output  Ctrl+T mouse  Ctrl+K keyboard  Ctrl+Q quit '
         )
 
     fragments = []
     if IS_TERMUX:
-        # Tappable button: releases the mouse so the next tap opens the keyboard
+        # Tappable buttons: help, and release-mouse-for-keyboard
+        fragments.append(('class:helpbtn', ' [?] ', _help_button_click))
         fragments.append(('class:kbbtn', ' [KB] ', _kb_button_click))
     if exec_state['running']:
         # Tappable button: jumps to the input bar so you can answer input()
@@ -531,6 +555,71 @@ def get_sidebar_text():
 
 def get_sidebar_cursor():
     return Point(0, tree_state['selected'])
+
+
+# ---------- Help panel (in-editor key bindings reference) ----------
+
+def get_help_text():
+    sections = [
+        ('Run', [
+            ('F5 / Ctrl+R', 'Run selection → enclosing loop → whole file'),
+            ('Ctrl+X', 'Stop running code'),
+            ('Ctrl+G / F6', 'Focus input bar (while running)'),
+            ('Ctrl+D', 'Send EOF to running script'),
+        ]),
+        ('File', [
+            ('Ctrl+S', 'Save (asks filename if untitled)'),
+        ]),
+        ('Edit', [
+            ('Ctrl+A', 'Select all'),
+            ('Ctrl+Z / Ctrl+Y', 'Undo / Redo'),
+            ('Tab / Shift+Tab', 'Indent / Dedent'),
+        ]),
+        ('View', [
+            ('F1 / Ctrl+O', 'Toggle this help panel'),
+            ('Ctrl+B', 'Toggle sidebar'),
+            ('Ctrl+E', 'Toggle output panel'),
+            ('Ctrl+T', 'Toggle mouse support'),
+            ('Ctrl+K', 'Release mouse for keyboard'),
+            ('Ctrl+Q / Ctrl+C', 'Quit'),
+        ]),
+        ('Output scrolling', [
+            ('Alt+↑/↓ or Ctrl+↑/↓', 'Scroll one line'),
+            ('Alt+PgUp/PgDn', 'Scroll one page'),
+            ('Alt+Home/End', 'Jump to oldest/newest'),
+        ]),
+        ('Sidebar (when focused)', [
+            ('↑ / ↓', 'Move selection'),
+            ('→ / ←', 'Expand / collapse folders'),
+            ('Enter', 'Open file / toggle folder'),
+            ('Ctrl+R', 'Refresh listing'),
+            ('Tab', 'Focus editor'),
+        ]),
+    ]
+
+    frags = [
+        ('class:help.title', f' s-py-editor v{VERSION} — Key Bindings '),
+        ('', '\n'),
+        ('class:help.hint',
+         ' Press Ctrl+O, F1, Esc, or tap [?] to close — ↑/↓/PgUp/PgDn scroll '),
+        ('', '\n\n'),
+    ]
+    for title, items in sections:
+        frags.append(('class:help.section', f' {title}\n'))
+        for key, desc in items:
+            frags.append(('class:help.key', f'   {key:<24}'))
+            frags.append(('', f'{desc}\n'))
+        frags.append(('', '\n'))
+    return frags
+
+
+help_control = FormattedTextControl(get_help_text, focusable=True, show_cursor=False)
+help_window = Window(
+    help_control,
+    style='class:help',
+    wrap_lines=True,
+    get_vertical_scroll=lambda _: min(max(0, help_state['scroll']), HELP_MAX_SCROLL),
+)
 
 
 # ---------- Output panel (docked, scrollable) ----------
@@ -1076,7 +1165,9 @@ body = VSplit([
         filter=Condition(lambda: sidebar_state['visible']),
     ),
     HSplit([
-        editor_window,
+        # Editor and help panel swap places: only one is visible at a time
+        ConditionalContainer(editor_window, filter=~help_visible),
+        ConditionalContainer(help_window, filter=help_visible),
         # Output is docked right above the status bar (never off-screen)
         ConditionalContainer(
             output_window,
@@ -1116,6 +1207,75 @@ in_editor = has_focus(buffer_control)
 input_focused = has_focus(input_area.buffer)
 output_visible = Condition(lambda: exec_state['show_output'])
 can_scroll_output = output_visible & dialog_inactive
+
+
+# ----- Help panel (F1 / Ctrl+O opens; F1 / Ctrl+O / Esc closes) -----
+
+@kb.add('f1', filter=~dialog_active)
+@kb.add('c-o', filter=~dialog_active)
+def toggle_help(event):
+    if help_state['visible']:
+        help_state['visible'] = False
+        event.app.layout.focus(buffer_control)
+        status['message'] = 'Help closed'
+    else:
+        help_state['visible'] = True
+        help_state['scroll'] = 0
+        event.app.layout.focus(help_control)
+        status['message'] = 'Help — Ctrl+O, F1, or Esc to close'
+    event.app.invalidate()
+
+
+@kb.add('escape', filter=help_visible, eager=True)
+def close_help(event):
+    help_state['visible'] = False
+    event.app.layout.focus(buffer_control)
+    status['message'] = 'Help closed'
+    event.app.invalidate()
+
+
+@kb.add('up', filter=help_visible)
+def help_scroll_up(event):
+    help_state['scroll'] = max(0, help_state['scroll'] - 1)
+    event.app.invalidate()
+
+
+@kb.add('down', filter=help_visible)
+def help_scroll_down(event):
+    help_state['scroll'] = min(HELP_MAX_SCROLL, help_state['scroll'] + 1)
+    event.app.invalidate()
+
+
+@kb.add('pageup', filter=help_visible)
+def help_page_up(event):
+    help_state['scroll'] = max(0, help_state['scroll'] - 10)
+    event.app.invalidate()
+
+
+@kb.add('pagedown', filter=help_visible)
+def help_page_down(event):
+    help_state['scroll'] = min(HELP_MAX_SCROLL, help_state['scroll'] + 10)
+    event.app.invalidate()
+
+
+@kb.add('home', filter=help_visible)
+def help_home(event):
+    help_state['scroll'] = 0
+    event.app.invalidate()
+
+
+@kb.add('end', filter=help_visible)
+def help_end(event):
+    help_state['scroll'] = HELP_MAX_SCROLL
+    event.app.invalidate()
+
+
+# Prevent Tab from moving focus away from help (there's nothing else to focus)
+@kb.add('tab', filter=help_visible)
+@kb.add('s-tab', filter=help_visible)
+def help_block_tab(event):
+    pass
+
 
 @kb.add('c-b', filter=dialog_inactive)
 def toggle_sidebar(event):
@@ -1336,12 +1496,19 @@ style = Style.from_dict({
     'output.header': 'bg:#2e2e5e #ffffff bold',
     'savebar': 'bg:#1f3a8a #ffffff bold',
     'inputbar': 'bg:#1f6a3a #ffffff bold',
+    'helpbtn': 'bg:#4444aa #ffffff bold',
     'kbbtn': 'bg:#1f3a8a #ffffff bold',
     'inbtn': 'bg:#1f6a3a #ffffff bold',
     'header': 'bg:#2a2a3a #ffffff',
     'header.title': 'bg:#2a2a3a #aaddff bold',
     'header.file': 'bg:#2a2a3a #aaffaa',
     'header.dim': 'bg:#2a2a3a #888888',
+    # Help panel colors
+    'help': 'bg:#1a1a2e #dddddd',
+    'help.title': 'bg:#4444aa #ffffff bold',
+    'help.hint': 'bg:#1a1a2e #888888 italic',
+    'help.section': 'bg:#2a2a3a #aaddff bold',
+    'help.key': 'bg:#1a1a2e #aaffaa',
 })
 
 
