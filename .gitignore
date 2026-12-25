@@ -36,3 +36,5 @@ app.py
 
 # scripts
 release.bat
+
+.pypirc
